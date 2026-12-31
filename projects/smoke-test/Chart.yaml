@@ -1,0 +1,6 @@
+apiVersion: v2
+name: smoke-test
+description: Minimal Helm chart to verify GKE deployment pipeline
+type: application
+version: 0.1.0
+appVersion: "1.27"

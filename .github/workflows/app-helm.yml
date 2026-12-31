@@ -1,0 +1,92 @@
+name: App Helm Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Folder name under projects/ (e.g. smoke-test, prism)"
+        required: true
+        type: string
+        default: smoke-test
+      action:
+        description: "Helm action"
+        required: true
+        type: choice
+        default: template
+        options: [template, upgrade, uninstall]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: helm-${{ inputs.project }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT: ${{ inputs.project }}
+      CHART_PATH: projects/${{ inputs.project }}
+      RELEASE_NAME: ${{ inputs.project }}
+      NAMESPACE: ${{ inputs.project }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      - name: Validate chart path & lint
+        if: inputs.action != 'uninstall'
+        run: |
+          if [ ! -d "$CHART_PATH" ]; then
+            echo "Error: $CHART_PATH does not exist"
+            exit 1
+          fi
+          helm lint "$CHART_PATH"
+
+      - name: Helm Template (dry run)
+        if: inputs.action == 'template'
+        run: helm template "$RELEASE_NAME" "$CHART_PATH" --namespace "$NAMESPACE"
+
+      - uses: google-github-actions/auth@v2
+        if: inputs.action != 'template'
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        if: inputs.action != 'template'
+        with:
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Verify GKE cluster exists & fetch credentials
+        if: inputs.action != 'template'
+        run: |
+          if ! gcloud container clusters describe "${{ vars.GKE_CLUSTER_NAME }}" \
+            --region="${{ vars.GCP_REGION }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" >/dev/null 2>&1; then
+            echo "Error: GKE cluster '${{ vars.GKE_CLUSTER_NAME }}' not found. Run the infra pipeline first."
+            exit 1
+          fi
+          gcloud container clusters get-credentials "${{ vars.GKE_CLUSTER_NAME }}" \
+            --region="${{ vars.GCP_REGION }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}"
+
+      - name: Helm Upgrade / Install
+        if: inputs.action == 'upgrade'
+        run: |
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --atomic \
+            --wait \
+            --timeout 5m
+
+      - name: Verify rollout
+        if: inputs.action == 'upgrade'
+        run: kubectl get pods,svc -n "$NAMESPACE"
+
+      - name: Helm Uninstall
+        if: inputs.action == 'uninstall'
+        run: helm uninstall "$RELEASE_NAME" --namespace "$NAMESPACE"
